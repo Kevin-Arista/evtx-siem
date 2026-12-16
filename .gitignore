@@ -1,1 +1,8 @@
-./zdrafts
+# samples
+db/
+evtx/
+rules/
+
+# dev
+zdrafts/
+modules/__pycache__

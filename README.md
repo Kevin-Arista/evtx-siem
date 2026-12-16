@@ -1,31 +1,25 @@
 # etw-Based SIEM
 
-> A lightweight SIEM in Python that ingests Windows `.evtx` logs, normalizes them into a common schema, and runs detections and correlations across files, with an AI layer that explains alerts instead of deciding them. I've divided this project into two parts: "Fundamental" and "AI-integration" Phases.
+> A lightweight SIEM in Python that ingests Windows `.evtx` logs, normalizes them into a hybrid schema, and runs detections and correlations across files—paired with an AI layer that explains alerts rather than deciding them. Divided into two phases: **Fundamental** and **AI-Integration**.
 
+> **Current Status:** Fundamental Phase (`ingest -> normalize -> store -> detect -> correlate -> explain`)
 
-> Currently in the Fundamental Phase of the project. 
-
-```
-ingest → normalize → store → detect → correlate → explain
-```
 ---
 
-## Why this project
+## Why This Project
 
-Security analysts often get a pile of `.evtx` files (Security, System, Sysmon, PowerShell) and need answers to questions that span all of them:
+Security analysts often receive a pile of `.evtx` files (Security, System, Sysmon, PowerShell) and need answers to questions that span multiple log channels:
 
-- *Did those failed logons end in a successful one?*
-- *What did that user do after logging in?*
-- *Which process spawned this PowerShell, and what did it touch next?*
-- *What process injected DLL into temp process?*
-- *What happened 5mins before and after the event occured?*
+- _Did those failed logons (`4625`) end in a successful one (`4624`)?_
+- _What did that user execute after logging in?_
+- _Which parent process spawned PowerShell, and what network connections or files did it touch next?_
+- _What process injected a DLL (`Sysmon EID 8` / `10`) into a temporary process?_
+- _What happened 5 minutes before and after the alert occurred?_
 
+Once the Fundamental SIEM is built, the project expands into **AI & ML Integration**:
 
-Once Fundamental SIEM is built, We can employ ML:
-- *What is a normal parent-child process, how can we use AI to detect anomalies? (isolated forest)*
-
-
-It's built to learn how a SIEM works internally and to practice Windows log analysis and detection engineering.
+- **LLM Alert Triage:** Summarizing correlated event timelines with strict record ID citations to reduce Tier 1/2 alert fatigue.
+- **Anomaly Detection:** Employing Isolation Forest models to baseline normal parent-child process trees and flag rare executions.
 
 ---
 
@@ -37,7 +31,7 @@ It's built to learn how a SIEM works internally and to practice Windows log anal
             └────────────┬────────────────┘
                          ▼
       ┌──────────────────────────────────────────┐
-      │  ingest.py: Schema on Write/read Hybrid  │
+      │  ingest.py: Schema on Write/Read Hybrid  │
       └──────────────────┬───────────────────────┘
                          ▼
             ┌─────────────────────────────────┐
@@ -48,7 +42,7 @@ It's built to learn how a SIEM works internally and to practice Windows log anal
    ┌────────────┐  ┌──────────────────┐   ┌──────────────┐
    │ Detections │  │   Correlation    │   │  Outputs     │
    │ YAML+SQL / │─▶│  process tree   │──▶│  CLI report  │
-   │ Sigma      │  │  triage + speed  │   │  Elastic     │
+   │ Sigma      │  │  triage + speed  │   │  Parquet     │
    └────────────┘  │ session tracking │   └──────────────┘
                    └────────┬─────────┘
                             ▼
@@ -57,38 +51,37 @@ It's built to learn how a SIEM works internally and to practice Windows log anal
                      └──────────────┘
 ```
 
-### Design principles
+### Design Principles
 
-Fundamental Phase
+**Fundamental Phase**
 
-1. **One all-encompassing events table** All .evtx logs will have System.* keys, which will zone out data extremely fast with column partitionining.
-2. **Detections are yaml files found inside 'detections/'** Adding a detection means adding a Sigma file.
-3. **Schema on Write/Read Hybrid**
+1. **One all-encompassing `events` table:** All `.evtx` logs share `System.*` keys, enabling fast column pruning and partitioning in DuckDB.
+2. **Detections as code:** Detection rules live as `.yml` Sigma rules inside `rules/`, compiled via `pySigma` into DuckDB SQL.
+3. **Schema-on-Write / Schema-on-Read Hybrid:** Core envelope metadata is typed for fast indexing, while variable payloads remain flexible JSON.
 
+**AI-Integration Phase**
 
-AI Integration Phase:
-
-
-1. **Rules detect, AI explains.** The LLM never creates or dismisses an alert on its own.
-2. **Every claim is traceable.** Alerts and AI output reference the original event record IDs.
+1. **Rules detect, AI explains:** Deterministic Sigma/SQL logic triggers alerts; the LLM never creates or dismisses an alert on its own.
+2. **Every claim is traceable:** Every AI summary or timeline narrative must cite exact `record_id` values from DuckDB.
 
 ---
 
-## Tech stack
+## Tech Stack
 
-| Layer | Tool |
-|---|---|
-| Language | Python 3.11+ |
-| `.evtx` parsing | [evtxParser](https://pypi.org/project/python-evtx/)
-| Storage and queries | [DuckDB](https://duckdb.org/) (embedded, SQL, no server) |
-| Detection rules | YAML + SQL, [Sigma](https://github.com/SigmaHQ/sigma) via [`pySigma`](https://github.com/SigmaHQ/pySigma) |
+| Layer                      | Tool                                                                                                      |
+| :------------------------- | :-------------------------------------------------------------------------------------------------------- |
+| **Language**               | Python 3.11+                                                                                              |
+| **`.evtx` Parsing**        | [`python-evtx`](https://pypi.org/project/python-evtx/)                                                    |
+| **Storage & Query Engine** | [DuckDB](https://duckdb.org/)                                 |
+| **Detection Rules**        | YAML + SQL, [Sigma](https://github.com/SigmaHQ/sigma) via [`pySigma`](https://github.com/SigmaHQ/pySigma) |
 
 ---
 
-## Schema Hybrid
+## Hybrid Schema
 
 ```sql
 CREATE OR REPLACE TABLE events (
+    event_hash      VARCHAR        PRIMARY KEY, -- SHA-256 hash of envelope + payload
     provider        VARCHAR        NOT NULL,
     event_id        UBIGINT        NOT NULL,
     timestamp       TIMESTAMP      NOT NULL,
@@ -103,85 +96,83 @@ CREATE OR REPLACE TABLE events (
 ---
 
 ## Usage
-commands: ingest, run, timeline
+
+Commands: `ingest`, `run`, `timeline`, `explain`
+
 ```bash
-# Ingest a file/folder of .evtx files into DuckDB, it will auto append or create a new database file if one does not exist
+# 1. Ingest a file or folder of .evtx logs into DuckDB (auto-creates or appends)
 python siem.py ingest --log <log-path> --db <db-path>
-python siem.py ingest --log <logs-paths> --db <db-path>
 
-# Run a saved query or all queries and generate alerts table, eventually export parquet files
+# 2. Run a single Sigma rule or an entire directory of rules and write matches to an alerts table
 python siem.py run --rule <detection-path> --db <db-path>
-python siem.py run --rule <detections-path> --db <db-path>
 
-# Timeline for one host, anchoring to a specific alertID or eventRecordID, must provide User GUID
+# 3. Build a process timeline for a host given a time window or specific record_id
 python siem.py timeline --host <hostname> --from <timestamp> --to <timestamp>
 python siem.py timeline --host <hostname> --recordID <eventRecordID>
 
-# use AI to explain an alert and reduce alert fatigue
+# 4. Use the AI layer to summarize an alert referencing it's surrounding context
 python siem.py explain --alert 42
 ```
 
+---
+
 ## Directory Structure
 
-```
+```text
 .
-├── logs/              # Windows Event Log files (.evtx)
+├── evtx/              # Windows Event Log files (.evtx)
 ├── db/                # DuckDB database files (.duckdb)
 ├── rules/             # Sigma detection rules (.yml)
 ├── modules/
-│   ├── ingest.py      # Loads .evtx files into DuckDB (creates or appends)
-│   ├── run.py         # Runs Sigma rules and writes matches to an alerts table
-│   └── timeline.py    # Builds a per-host event timeline by time range or record ID
-└── siem.py            # CLI entry point (ingest, run, timeline)
+│   ├── ingest.py      # Parses .evtx into DuckDB with SHA-256 deduplication
+│   ├── run.py         # Translates Sigma via pySigma and executes detections
+│   └── timeline.py    # Correlates process trees & user sessions around alerts
+└── siem.py            # CLI entry point (ingest, run, timeline, explain)
 ```
 
-
----
-## Lessons
-Schema on Read v Schema on Write :
-- Schema on Write means you parse and force a schema on logs before storing in them in the SIEM database
-- Schema on Read means you store logs as is in the database, so you delay parsing them until you query them 
-
-Modern SIEM will use a hybrid model. They use Schema on Write, when dealing with high priority logs that should be able to be zoned easily when quering-- such as security events. Schema on Read, is delayed parsing, so you store the raw data log as is, and only parse it when you want to read it, you parse however you like.
-- Schema on Write Example: parsing Windows Sysmon Events using Envelope + Payload approach, using System.* keys as columns, and storing the rest of the json in "event_data" column, where it is a JSON string, not just a raw string of data.
-- Schema on Read Example: data that is classified as noisy such as DNS queries, you don't really have to run all sorts of complex queries on them. 
-
-Parsing EVTX NDJSON objects:
-- When normalizing our object with the read_json(), it converts the ndjson obj into STRUCT implicilty, so we explicity define to read as JSON using 'columns = {Event: 'JSON'}'. This is beacause column names are case-insensitive and ProcessGUID and ProcessGuid are interpreted as the same. 
-- Additionally, if an event, doesn't a specified key, the object will not be skipped and istead just fill in that column as NULL.
-
-## TODO
-
-Ensure we watch out for duplicates. Make sure, we make a primary key-- called hash. And we hash not only the "event_data", but the whole ndjson log-- or at least the columns we are choosing to abstract and the eventData or userData.
 ---
 
-## Testing and validation
 
-- **Count parity:** event counts per file/ID must match `Get-WinEvent`.
-- **Detection tests:** each rule has a positive and a negative sample.
-- **Reference tools:** compare findings with [Chainsaw](https://github.com/WithSecureLabs/chainsaw) and [Hayabusa](https://github.com/Yamato-Security/hayabusa).
-- **Attack data:** generate telemetry with [Atomic Red Team](https://github.com/redcanaryco/atomic-red-team) in an isolated Windows VM.
+## Developer Notes
+
+### Data Prunning During Data Collection
+
+- During data collection, we will focus on the events whose main event logging is based on the `EventData` and the `UserData` details. Therefore we will be ommittintg `BinaryData` and `DebugData`-based events. This is because majority of anomaly detection techniques are based on analyzing and correlating `EventData` and `UserData` fields. When ingesting logs, those without a `EventData` or `UserData` field will be dropped and not normalized into our SIEM's database.
+
+### Schema-on-Write vs. Schema-on-Read Hybrid
+
+- **Schema-on-Write:** Enforces strict column types before storage. Used here for the `System` envelope (`provider`, `event_id`, `timestamp`, `record_id`, `computer`) so DuckDB can prune partitions and filter millions of rows in milliseconds.
+- **Schema-on-Read:** Stores raw/semi-structured payloads as-is and parses fields at query time. Used here for `event_data` and `user_data` (`JSON` columns) because different Windows providers have hundreds of varying keys (e.g., noisy DNS queries vs. detailed Sysmon process events).
+
+### Parsing EVTX NDJSON & Case Sensitivity
+
+- When normalizing `.evtx` records into DuckDB with `read_json()`, implicit `STRUCT` inference can fail or collide because SQL column names are case-insensitive (e.g., `ProcessGUID` vs. `ProcessGuid`).
+- Explicitly reading payloads as `JSON` (`columns = {'Event': 'JSON'}`) prevents schema collisions across different providers and safely fills missing keys as `NULL` rather than dropping events.
+
+### Deduplication Strategy (`TODO`)
+
+- Re-ingesting overlapping `.evtx` exports can create duplicate alerts. Generate a deterministic `event_hash` (SHA-256) over the normalized envelope fields plus the canonicalized `event_data`/`user_data` JSON string and enforce it as the `PRIMARY KEY` (`INSERT OR IGNORE`).
 
 ---
 
-## Data and safety
+## Safety Notes
 
-- Only analyze logs you own or that are published for research.
-- Never commit real logs containing personal data. `logs/` and `*.duckdb` are git-ignored.
-- Run attack simulations only in isolated lab VMs.
+- Only analyze logs you own or that are published for security research.
+- Never commit real logs or databases containing PII/credentials (`logs/` and `*.duckdb` are git-ignored).
+- Execute Atomic Red Team simulations and malware artifacts strictly inside isolated, non-networked lab VMs.
 
 ---
 
 ## References
 
-- [Microsoft: Windows Security audit events](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/security-auditing-overview)
-- [Sysmon](https://learn.microsoft.com/en-us/sysinternals/downloads/sysmon)
+- [Microsoft: Windows Security Audit Events](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/security-auditing-overview)
+- [Microsoft Sysinternals: Sysmon](https://learn.microsoft.com/en-us/sysinternals/downloads/sysmon)
 - [Elastic Common Schema (ECS)](https://www.elastic.co/guide/en/ecs/current/index.html)
-- [MITRE ATT&CK](https://attack.mitre.org/)
-- [SigmaHQ](https://github.com/SigmaHQ/sigma)
+- [MITRE ATT&CK Framework](https://attack.mitre.org/)
+- [SigmaHQ Rule Repository](https://github.com/SigmaHQ/sigma)
 
 ---
 
 ## License
 
-MIT (to be added).
+MIT
